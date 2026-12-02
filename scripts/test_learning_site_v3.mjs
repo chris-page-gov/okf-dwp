@@ -107,6 +107,28 @@ test('v2 identity, foreign paths and unbound package references reject', async t
   assert.throws(() => validateWorkbenchRegistry(registry, new Map(f.workbench.questions.map(row => [row.id, row.question]))),
     /committed public registry/);
 });
+test('Core 0.3 preview admits just six versioned outputs bound to committed inputs', async t => {
+  const f = await fixture(t);
+  const diagram = ref('assets/source-roles-diagram.svg', Buffer.from('<svg/>'));
+  f.manifest.files.push(diagram);
+  assert.deepEqual(validateManifest(f.manifest, f.commit).inputs.get('docs/source-roles-diagram.svg'),
+    { ...diagram, path: 'docs/source-roles-diagram.svg' });
+  const path = 'previews/pension-credit-core03/v1';
+  const source = 'evaluation/core03-pilot-publication/v1';
+  const members = ['dmg-chapter-84-retained.pdf', 'evidence.json', 'manifest.json', 'okf-explorer.json.gz', 'source.zip', 'walkthrough.html'];
+  for (const name of members) f.manifest.files.push(ref(`${path}/${name}`, Buffer.from(name)));
+  assert.throws(() => validateManifest(f.manifest, f.commit), /Unexpected Core 0.3 pilot output/);
+  f.manifest.core03_pilot_preview = {root: path, files: members.length};
+  const plan = validateManifest(f.manifest, f.commit);
+  for (const name of members) {
+    assert.deepEqual(plan.inputs.get(`${source}/${name}`), ref(`${source}/${name}`, Buffer.from(name)));
+  }
+  const changed = structuredClone(f.manifest);
+  changed.files.push(ref(`${path}/extra.json`, Buffer.from('unlisted')));
+  assert.throws(() => validateManifest(changed, f.commit), /Unexpected Core 0.3 pilot output/);
+  changed.files = f.manifest.files.slice(0, -1);
+  assert.throws(() => validateManifest(changed, f.commit), /Core 0.3 pilot file census differs/);
+});
 test('changed local part and changed committed registry fail before public requests', async t => {
   const f = await fixture(t);
   await writeFile(resolve(f.site, prefix, 'parts/staff-001-000.json'), 'changed');

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 from html import escape
+from io import BytesIO
 import json
 from pathlib import Path
 import posixpath
 import re
 from urllib.parse import quote, unquote
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from build_bundle import ROOT, ROUTE, canonical, digest
 
@@ -23,6 +26,11 @@ LEGACY_LINK = re.compile(
     r"(?<=\()https://github\.com/chris-page-gov/okf-dwp/blob/main/bundle/"
     r"(records/[^?#)\s]+\.md)(?=\))"
 )
+PUBLICATION_DIRECTORY = "evaluation/core03-pilot-publication/v1"
+PUBLICATION_ROUTE = "previews/pension-credit-core03/v1"
+PUBLICATION_SCHEMA = "okf-dwp-core03-pilot-publication.v1"
+RETAINED_PDF = "dmg-chapter-84-retained.pdf"
+SOURCE_PDF_PATH = "source/pdf/dmg-vol14-ch84.pdf"
 TITLE = "Pension Credit guidance · Core 0.3 evidence review"
 LIMIT = (
     "Independent evidence navigation from a frozen source. "
@@ -54,8 +62,24 @@ def read_frozen_pilot(root: Path) -> dict[str, bytes]:
     return files
 
 
-def render_walkthrough(question: str, entry: str, page: str, source_url: str) -> bytes:
-    reader = "../reader/explore/?bundle=/candidate/okf-explorer.json&amp;view=reader#"
+def render_walkthrough(question: str, entry: str, page: str, source_url: str, *, public=False) -> bytes:
+    if public:
+        bundle = quote(f"/okf-dwp/{PUBLICATION_ROUTE}/okf-explorer.json.gz", safe="")
+        reader = f"/okf-explorer/explore/?bundle={bundle}&amp;view=reader#"
+        source_link = (
+            f'<a href="{RETAINED_PDF}#page=35">retained DWP PDF at page 35</a> '
+            'for this exact passage. Follow the '
+            f'<a href="{escape(source_url, quote=True)}">publisher’s file link</a> '
+            'to check for a later revision.'
+        )
+        downloads = (
+            '<p><a href="source.zip">Download the Core 0.3 Markdown bundle</a> · '
+            '<a href="/okf-dwp/NOTICE.html">Source rights and attribution</a></p>'
+        )
+    else:
+        reader = "../reader/explore/?bundle=/candidate/okf-explorer.json&amp;view=reader#"
+        source_link = f'<a href="{escape(source_url, quote=True)}">official source at page 35</a>.'
+        downloads = ""
     return f"""<!doctype html>
 <html lang="en-GB">
 <head>
@@ -76,11 +100,11 @@ def render_walkthrough(question: str, entry: str, page: str, source_url: str) ->
     <li>Open the <a href="{reader}{quote(entry)}">Pension Credit research question</a> in Explorer.</li>
     <li>Follow its research reference to <a href="{reader}{quote(page)}">chapter 84, PDF page 35</a>.
         The retained passage covers DMG 84351–84353.</li>
-    <li>Compare the passage with the <a href="{escape(source_url, quote=True)}">official source at page 35</a>.
+    <li>Compare the passage with the {source_link}
         Check nearby passages, source currency and cross-references before relying on the result.</li>
   </ol>
   <p>{escape(LIMIT)}</p>
-  <p><a href="evidence.json">Read the bounded evidence packet</a></p>
+  <p><a href="evidence.json">Read the bounded evidence packet</a></p>{downloads}
 </main></body>
 </html>
 """.encode()
@@ -229,15 +253,59 @@ def project(root: Path = ROOT) -> dict[str, bytes]:
     return outputs
 
 
+def public_package(candidate: dict[str, bytes], retained_pdf: bytes) -> dict[str, bytes]:
+    """Wrap the unchanged candidate for bounded static delivery."""
+    source_archive = BytesIO()
+    with ZipFile(source_archive, mode="w") as archive:
+        for path, content in sorted(candidate.items()):
+            if path.startswith("source/"):
+                entry = ZipInfo(path.removeprefix("source/"))
+                entry.compress_type = ZIP_DEFLATED
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                archive.writestr(entry, content, compresslevel=9)
+
+    packet = json.loads(candidate["evidence.json"])
+    require(retained_pdf.startswith(b"%PDF-") and digest(retained_pdf) == packet["source_pdf_sha256"],
+            "The retained DWP PDF does not match the source cited in the frozen pilot")
+    packet["retained_pdf"] = f"{RETAINED_PDF}#page=35"
+    packet["publisher_link_note"] = (
+        "The captured DWP file URL may redirect to a later revision. "
+        "Use the retained PDF for the passage in this packet and check its source PDF SHA-256."
+    )
+    files = {
+        RETAINED_PDF: retained_pdf,
+        "evidence.json": canonical(packet),
+        "okf-explorer.json.gz": gzip.compress(candidate["okf-explorer.json"], mtime=0),
+        "source.zip": source_archive.getvalue(),
+        "walkthrough.html": render_walkthrough(
+            packet["question"], packet["question_record"], packet["source_record"],
+            packet["source_url"], public=True,
+        ),
+    }
+    files["manifest.json"] = canonical({
+        "schema": PUBLICATION_SCHEMA,
+        "core_version": "0.3",
+        "source_commit": BASE_COMMIT,
+        "uncompressed_reader_sha256": digest(candidate["okf-explorer.json"]),
+        "files": [{"path": path, "bytes": len(raw), "sha256": digest(raw)}
+                  for path, raw in sorted(files.items())],
+    })
+    return files
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--public-package", action="store_true",
+                        help="Wrap the candidate for review as a bounded static publication")
     args = parser.parse_args()
     output = args.output.absolute()
     require(not output.resolve().is_relative_to(ROOT),
             "Candidate output must be outside the source checkout")
-    outputs = project()
+    candidate = project()
+    outputs = public_package(candidate, (ROOT / SOURCE_PDF_PATH).read_bytes()) if args.public_package else candidate
     if args.check:
         actual = {path.relative_to(output).as_posix() for path in output.rglob("*") if path.is_file()}
         require(actual == set(outputs), "Candidate file census changed")
@@ -249,7 +317,7 @@ def main() -> None:
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-    print(json.dumps(json.loads(outputs["manifest.json"])["counts"], sort_keys=True))
+    print(json.dumps(json.loads(candidate["manifest.json"])["counts"], sort_keys=True))
 
 
 if __name__ == "__main__":

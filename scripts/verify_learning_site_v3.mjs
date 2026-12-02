@@ -15,6 +15,11 @@ export const LIMITS = Object.freeze({ concurrent_requests: 4, timeout_ms_per_req
   max_input_bytes: 134217728,
   max_files: 4096, max_inputs: 8192, retries: 0 });
 const HERE = fileURLToPath(import.meta.url);
+const CORE03_SOURCE = 'evaluation/core03-pilot-publication/v1';
+const CORE03_ROUTE = 'previews/pension-credit-core03/v1';
+const SOURCE_ROLES_ASSET = 'assets/source-roles-diagram.svg';
+const SOURCE_ROLES_INPUT = 'docs/source-roles-diagram.svg';
+const CORE03_MEMBERS = new Set(['dmg-chapter-84-retained.pdf', 'evidence.json', 'manifest.json', 'okf-explorer.json.gz', 'source.zip', 'walkthrough.html']);
 const digest = raw => createHash('sha256').update(raw).digest('hex');
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 const roots = new Set(['README', 'CHANGELOG', 'NOTICE', 'AI_USAGE', 'LICENSE_DECISIONS', 'REPOSITORY_STATUS']);
@@ -111,7 +116,11 @@ export function validateManifest(manifest, commit) {
   check(approval && approval.bytes === retained.approval.bytes && approval.sha256 === retained.approval.sha256, 'Approval input binding differs');
   check([...inputs.values()].reduce((sum, row) => sum + row.bytes, 0) <= LIMITS.max_input_bytes, 'Aggregate immutable inputs exceed bound');
   check(Array.isArray(manifest.files) && manifest.files.length > 0 && manifest.files.length <= LIMITS.max_files, 'Invalid output census');
-  const outputs = new Map(); let total = 0, workbenchBytes = 0, workbenchFiles = 0;
+  const pilot = manifest.core03_pilot_preview;
+  if (pilot !== undefined) {
+    check(pilot?.root === CORE03_ROUTE && pilot.files === CORE03_MEMBERS.size, 'Invalid Core 0.3 pilot receipt');
+  }
+  const outputs = new Map(); let total = 0, workbenchBytes = 0, workbenchFiles = 0, pilotFiles = 0;
   for (const row of manifest.files) {
     binding(row, row.path === '.nojekyll'); check(!outputs.has(row.path), 'Duplicate output');
     const archiveRoot = [...releases].find(prefix => row.path.startsWith(prefix + '/'));
@@ -123,11 +132,23 @@ export function validateManifest(manifest, commit) {
       check(/^evaluation\/evidence-workbench\/(?:manifest\.json|packages\/staff-[0-9]{3}\.json|parts\/staff-[0-9]{3}-[0-9]{3}\.json)$/.test(row.path),
         'Unexpected workbench output');
       workbenchBytes += row.bytes; workbenchFiles++;
+    } else if (row.path === SOURCE_ROLES_ASSET) {
+      check(row.bytes <= 65536 && !inputs.has(SOURCE_ROLES_INPUT), 'Invalid source roles diagram binding');
+      inputs.set(SOURCE_ROLES_INPUT, { ...row, path: SOURCE_ROLES_INPUT });
+    } else if (row.path.startsWith(CORE03_ROUTE + '/')) {
+      const member = row.path.slice(CORE03_ROUTE.length + 1);
+      check(pilot && CORE03_MEMBERS.has(member), 'Unexpected Core 0.3 pilot output');
+      const path = `${CORE03_SOURCE}/${member}`;
+      check(!inputs.has(path), 'Core 0.3 pilot input collision');
+      inputs.set(path, { ...row, path });
+      pilotFiles++;
     } else check(row.path === '.nojekyll' || row.path === 'assets/learning.css' || row.path === 'index.html'
-      || manifest.source_pages.some(source => source.path.replace(/\.md$/, '.html') === row.path), 'Unexpected documentation output');
+      || manifest.source_pages.some(source => source.path.replace(/\.md$/, '.html') === row.path),
+      'Unexpected documentation output: ' + row.path);
     outputs.set(row.path, row); total += row.bytes;
   }
   check(total <= LIMITS.max_total_bytes, 'Total output bytes exceed bound');
+  check(pilotFiles === (pilot?.files ?? 0), 'Core 0.3 pilot file census differs');
   check(workbenchFiles === workbench.files && workbenchBytes === workbench.bytes,
     'Workbench receipt and public file census differ');
   check(outputs.get('evaluation/evidence-workbench/manifest.json')?.sha256 === workbench.manifest_sha256,
@@ -302,9 +323,18 @@ export async function run({ repo, site, commit, output }, fetcher = fetch) {
   return receipt;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const args = process.argv.slice(2); assert.equal(args.length, 8, 'Use --repo DIR --site DIR --commit SHA --output FRESH_DIR');
-  assert.deepEqual([args[0], args[2], args[4], args[6]], ['--repo', '--site', '--commit', '--output']);
-  const result = await run({ repo: args[1], site: args[3], commit: args[5], output: args[7] });
-  console.log(JSON.stringify({ status: result.status, source_commit: result.source_commit, matched_requests: result.matched_requests, error: result.error }));
-  if (result.status !== 'passed') process.exitCode = 1;
+  const args = process.argv.slice(2);
+  assert.deepEqual([args[0], args[2], args[4]], ['--repo', '--site', '--commit']);
+  const config = { repo: args[1], site: args[3], commit: args[5] };
+  if (args.length === 7 && args[6] === '--admit-only') {
+    const candidate = await admit(config.repo, config.site, config.commit);
+    console.log(JSON.stringify({ status: 'admitted', source_commit: config.commit,
+      files: candidate.plan.outputs.size, bytes: candidate.plan.total, git_inputs: candidate.gitInputs.length }));
+  } else {
+    assert.equal(args.length, 8, 'Use --repo DIR --site DIR --commit SHA --output FRESH_DIR or --admit-only');
+    assert.equal(args[6], '--output');
+    const result = await run({ ...config, output: args[7] });
+    console.log(JSON.stringify({ status: result.status, source_commit: result.source_commit, matched_requests: result.matched_requests, error: result.error }));
+    if (result.status !== 'passed') process.exitCode = 1;
+  }
 }

@@ -25,6 +25,11 @@ BASE = "/okf-dwp/"
 REPOSITORY = "https://github.com/chris-page-gov/okf-dwp"
 ROOT_DOCS = {"README.md", "CHANGELOG.md", "NOTICE.md", "AI_USAGE.md", "LICENSE_DECISIONS.md", "REPOSITORY_STATUS.md"}
 EXAMPLE_REGISTRY = "evidence-examples/registry.json"
+CORE03_PILOT_SOURCE = "evaluation/core03-pilot-publication/v1"
+CORE03_PILOT_ROUTE = "previews/pension-credit-core03/v1"
+CORE03_PILOT_MEMBERS = {
+    "dmg-chapter-84-retained.pdf", "evidence.json", "manifest.json", "okf-explorer.json.gz", "source.zip", "walkthrough.html",
+}
 EXAMPLE_LIMIT = 32 * 1024 * 1024
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -406,6 +411,10 @@ def rewrite_link(href: str, source: str, pages: set[str], tracked: set[str], com
         return source_url(source, commit)
     if target in (published or set()):
         path = BASE + target
+    elif target.startswith(CORE03_PILOT_SOURCE + "/"):
+        member = target.removeprefix(CORE03_PILOT_SOURCE)
+        destination = CORE03_PILOT_ROUTE + member
+        path = BASE + destination if destination in (published or set()) else source_url(target, commit)
     elif target in pages:
         path = BASE + page_path(target)
     elif any(item.startswith(target.rstrip('/') + '/') for item in tracked):
@@ -494,6 +503,25 @@ Source dates and capture dates remain distinct. This page describes the project;
     return title, result
 
 
+def core03_pilot_preview(root: Path, committed: dict) -> dict[str, bytes]:
+    prefix = CORE03_PILOT_SOURCE + "/"
+    names = {path.removeprefix(prefix) for path in committed if path.startswith(prefix)}
+    if not names:
+        return {}
+    require(names == CORE03_PILOT_MEMBERS, "Core 0.3 pilot publication census differs")
+    members = {
+        name: committed_member(root, prefix + name, 4 * 1024 * 1024, committed)
+        for name in sorted(names)
+    }
+    manifest = strict_json(members["manifest.json"])
+    require(manifest["schema"] == "okf-dwp-core03-pilot-publication.v1"
+            and manifest["core_version"] == "0.3"
+            and manifest["files"] == [file_identity(name, raw) for name, raw in members.items()
+                                      if name != "manifest.json"],
+            "Core 0.3 pilot manifest differs from its committed publication files")
+    return {f"{CORE03_PILOT_ROUTE}/{name}": raw for name, raw in members.items()}
+
+
 def build(root: Path, out: Path, commit: str) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("A full source commit is required")
@@ -510,13 +538,18 @@ def build(root: Path, out: Path, commit: str) -> dict:
     from workbench_publication import publish_workbench
     workbench, workbench_receipt = publish_workbench(
         lambda path, cap: committed_member(root, path, cap, committed), committed, strict_json, verify_context_budget)
-    outputs: dict[str, bytes] = {"assets/learning.css": CSS.encode(), ".nojekyll": b"", **examples, **workbench}
+    core03 = core03_pilot_preview(root, committed)
+    outputs: dict[str, bytes] = {
+        "assets/learning.css": CSS.encode(), ".nojekyll": b"", **examples, **workbench, **core03,
+    }
     learning_path = committed_member(root, "docs/learning-path.md", 2 * 1024 * 1024, committed).decode()
     if source_roles_diagram.HEADING in learning_path:
         diagram_svg = committed_member(root, str(source_roles_diagram.SVG), 65536, committed)
         source_roles_diagram.check(learning_path, diagram_svg)
         outputs[source_roles_diagram.PUBLISHED_SVG] = diagram_svg
-    published_assets = set(examples) | set(workbench) | ({source_roles_diagram.PUBLISHED_SVG} if source_roles_diagram.PUBLISHED_SVG in outputs else set())
+    published_assets = set(examples) | set(workbench) | set(core03)
+    if source_roles_diagram.PUBLISHED_SVG in outputs:
+        published_assets.add(source_roles_diagram.PUBLISHED_SVG)
     for path in sorted(pages):
         full = root / path
         if full.is_symlink() or not full.resolve().is_relative_to(root.resolve()):
@@ -547,6 +580,9 @@ def build(root: Path, out: Path, commit: str) -> dict:
     if workbench_receipt is not None:
         manifest.update(schema="okf-dwp-learning-site.v3", evidence_workbench=workbench_receipt,
                         scope="Tracked public documentation, approved retained examples and declared public staff-question workbench evidence. Excludes private correspondence and unlisted corpus files. No legal applicability or AI answer acceptance is implied.")
+    if core03:
+        manifest["core03_pilot_preview"] = {"root": CORE03_PILOT_ROUTE, "files": len(core03)}
+        manifest["scope"] += " Includes the bounded Pension Credit Core 0.3 pilot preview."
     outputs["site-manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     for path, raw in outputs.items():
         destination = out / path
