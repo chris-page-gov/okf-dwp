@@ -5,6 +5,11 @@
 - Link the central current and historical OKF standards register and public bundle catalogue.
 - Add a deterministic Core 0.3 candidate for the frozen Pension Credit pilot,
   with a source-linked walkthrough and complete record and assertion checks.
+- Prepare the bounded Pension Credit walkthrough, graph and source archive for
+  Pages. Check the complete Pages file inventory before deployment, including
+  the existing source-roles diagram and the new preview’s committed bytes.
+  Retain the exact Chapter 84 PDF alongside the evidence packet because the
+  recorded publisher URL can redirect to a different revision.
 
 
 ## Service 0.8.0 publication — 14 November 2026

@@ -564,6 +564,7 @@ jobs:
           uv sync --locked --project tools/learning-site
           uv run --locked --project tools/learning-site python -m unittest discover -s scripts -p test_workbench_publication.py
           uv run --locked --project tools/learning-site python scripts/build_learning_site.py --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/workbench-site"
+          node scripts/verify_learning_site_v3.mjs --repo "$GITHUB_WORKSPACE" --site "$RUNNER_TEMP/workbench-site" --commit "$GITHUB_SHA" --admit-only
 
   current_explorer_validation:
     # Additive consumer compatibility never rewrites the frozen replay pins.
